@@ -192,9 +192,12 @@ pub fn tile_destinations(
 /// The lowering truncates origin and size separately, so each value is
 /// nudged a quarter pixel inward of the next integer to survive rounding.
 fn logical_rect(rect: PixelRect, scale: f32) -> Rect {
+    // Truncation rounds toward zero, so a negative origin (a page scrolled
+    // past the top or left edge) is nudged the other way.
+    let nudge = |value: i32| value as f32 + if value < 0 { -0.25 } else { 0.25 };
     Rect::from_xywh(
-        (rect.x as f32 + 0.25) / scale,
-        (rect.y as f32 + 0.25) / scale,
+        nudge(rect.x) / scale,
+        nudge(rect.y) / scale,
         (rect.width as f32 + 0.25) / scale,
         (rect.height as f32 + 0.25) / scale,
     )
@@ -451,6 +454,20 @@ mod tests {
                 );
                 assert_eq!((rect.origin.x * scale) as i32, value, "scale {scale}");
                 assert_eq!((rect.size.width * scale) as i32, value, "scale {scale}");
+            }
+            // A page scrolled past the top-left edge has negative origins.
+            for value in [-1, -7, -500, -1021, -2604] {
+                let rect = logical_rect(
+                    PixelRect {
+                        x: value,
+                        y: value,
+                        width: 10,
+                        height: 10,
+                    },
+                    scale,
+                );
+                assert_eq!((rect.origin.x * scale) as i32, value, "scale {scale}");
+                assert_eq!((rect.origin.y * scale) as i32, value, "scale {scale}");
             }
         }
     }

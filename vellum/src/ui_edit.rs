@@ -615,20 +615,7 @@ impl VellumApp {
                         Ok(()) => {
                             self.render_revision.update(|v| *v = v.wrapping_add(1));
                             if let Some(document) = self.document.get() {
-                                let rendering = format!(
-                                    "{} — rendering page {} of {}",
-                                    document.title(),
-                                    page + 1,
-                                    document.page_count()
-                                );
-                                if self.status.get() == rendering {
-                                    self.status.set(format!(
-                                        "{} — page {} of {}",
-                                        document.title(),
-                                        page + 1,
-                                        document.page_count()
-                                    ));
-                                }
+                                self.mark_page_rendered(&document, page);
                             }
                         }
                         Err(error) => {

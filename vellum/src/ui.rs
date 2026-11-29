@@ -174,7 +174,11 @@ impl VellumApp {
             // PDF pages are rendered at the size the page view lays out at.
             // Before the first layout that size is unknown, and a render at
             // a guessed scale would only delay the real one.
-            if let Some(display) = self.display_box() {
+            // Only fitted pages are cheap enough to render ahead: a zoomed
+            // page can be 4096 px and would delay the next zoom's render.
+            if self.fit_to_window.get()
+                && let Some(display) = self.display_box()
+            {
                 self.prefetch_pdf_neighbours(&document, page, display);
             }
             return;
@@ -243,19 +247,27 @@ impl VellumApp {
                 now
             }
         };
-        // The first render of a page is not debounced: nothing is shown yet.
-        if shown.is_some() && now.duration_since(since) < RENDER_SETTLE {
-            return;
-        }
         if shown
             .as_ref()
             .is_some_and(|shown| shown.render_scale_milli == scale)
         {
-            if rt.neighbours != Some((generation, page, scale)) {
+            let prefetch =
+                self.fit_to_window.get() && rt.neighbours != Some((generation, page, scale));
+            if prefetch {
                 rt.neighbours = Some((generation, page, scale));
-                drop(rt);
+            }
+            drop(rt);
+            // A page that was already rendered produces no completion, so
+            // clear its "rendering" status here.
+            self.mark_page_rendered(&document, page);
+            if prefetch {
                 self.prefetch_pdf_neighbours(&document, page, (width, height));
             }
+            return;
+        }
+        // Wait for a live resize or zoom to settle before re-rendering. The
+        // first render of a page is not delayed: nothing is shown yet.
+        if shown.is_some() && now.duration_since(since) < RENDER_SETTLE {
             return;
         }
         if document.pending_render_scale(page).is_some() {
@@ -263,6 +275,24 @@ impl VellumApp {
         }
         drop(rt);
         self.request_page_at_scale(page, scale);
+    }
+
+    /// Replace the "rendering page N" status once page N is shown.
+    pub(super) fn mark_page_rendered(&self, document: &Document, page: usize) {
+        let rendering = format!(
+            "{} — rendering page {} of {}",
+            document.title(),
+            page + 1,
+            document.page_count()
+        );
+        if self.status.get() == rendering {
+            self.status.set(format!(
+                "{} — page {} of {}",
+                document.title(),
+                page + 1,
+                document.page_count()
+            ));
+        }
     }
 
     /// The GPU tiles of the current render of a PDF page, built once per render.
@@ -708,6 +738,107 @@ mod tests {
             modifiers: KeyModifiers::empty(),
         }));
         assert_eq!(activations.get(), 1);
+    }
+
+    fn two_page_pdf() -> std::path::PathBuf {
+        let content = "0 0 0 rg 10 10 50 50 re f";
+        let objects = [
+            String::from("<< /Type /Catalog /Pages 2 0 R >>"),
+            String::from("<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>"),
+            String::from("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>"),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+            String::from("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>"),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 6\n0000000000 65535 f \n").as_bytes());
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        let path =
+            std::env::temp_dir().join(format!("vellum-ui-schedule-{}.pdf", std::process::id()));
+        std::fs::write(&path, pdf).unwrap();
+        path
+    }
+
+    /// Tick the scheduler until the current page shows `scale`.
+    fn settle(app: &VellumApp, page: usize, scale: u32) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            app.poll_editor();
+            app.schedule_page_render();
+            let document = app.document.get().unwrap();
+            if document
+                .cached_render(page)
+                .unwrap()
+                .is_some_and(|shown| shown.render_scale_milli == scale)
+                && document.pending_render_scale(page).is_none()
+            {
+                app.poll_editor();
+                app.schedule_page_render();
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "render never settled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn page_renders_follow_the_settled_display_size() {
+        let path = two_page_pdf();
+        let document = Document::open(&path).unwrap();
+        let app = VellumApp::new(Some(document.clone()), 0, String::new());
+        let display = app.runtime.get().lock().unwrap().display.clone();
+
+        // The page view lays out at 400x200 physical pixels: scale 2.
+        *display.lock().unwrap() = Some((0, 400, 200));
+        settle(&app, 0, 2_000);
+        let shown = document.cached_render(0).unwrap().unwrap();
+        assert_eq!((shown.bitmap.width(), shown.bitmap.height()), (400, 200));
+        // Fitted pages prefetch their neighbour at the same display size.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while document
+            .cached_render(1)
+            .unwrap()
+            .is_none_or(|next| next.render_scale_milli != 2_000)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "neighbour not prefetched"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // A resize re-renders once the new size settles, latest size wins.
+        *display.lock().unwrap() = Some((0, 300, 150));
+        app.schedule_page_render();
+        *display.lock().unwrap() = Some((0, 500, 250));
+        settle(&app, 0, 2_500);
+        // Page 0 at 2.0 and 2.5, page 1 at 2.0: the 1.5 size never rendered.
+        assert_eq!(document.render_stats(), (3, 1));
+
+        // Moving to an already rendered page clears its "rendering" status.
+        app.move_page(1);
+        *display.lock().unwrap() = Some((1, 400, 200));
+        settle(&app, 1, 2_000);
+        assert!(
+            !app.status.get().contains("rendering"),
+            "{}",
+            app.status.get()
+        );
+        drop(app);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
