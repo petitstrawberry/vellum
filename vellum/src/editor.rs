@@ -110,6 +110,15 @@ pub struct Runtime {
     pub results: Vec<Completion>,
     pub mapping: CanvasMapping,
     pub title: String,
+    /// Physical page size the PDF page view last laid out at.
+    pub display: crate::ui::DisplayTarget,
+    /// The display scale wanted for the current page and since when, so a
+    /// live resize or zoom is rendered once it settles, not every frame.
+    pub wanted: Option<(u64, usize, u32, std::time::Instant)>,
+    /// Neighbours already prefetched for this (document, page, scale).
+    pub neighbours: Option<(u64, usize, u32)>,
+    /// GPU tiles of recently shown renders, newest last.
+    pub page_tiles: Vec<Arc<crate::ui::PageTiles>>,
 }
 impl Runtime {
     pub fn dirty(&self) -> bool {

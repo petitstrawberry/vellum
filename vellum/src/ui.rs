@@ -5,7 +5,11 @@ use std::sync::{Arc, Mutex};
 
 #[path = "ui_edit.rs"]
 mod edit_ui;
+#[path = "page_view.rs"]
+mod page_view;
 use crate::editor::{CanvasMapping, Completion, Drag, Job, Pending, Runtime, Tool};
+use page_view::PageView;
+pub use page_view::{DisplayTarget, PageTiles};
 use vellum_core::{
     Bitmap,
     editing::{EditOperation, EditSession},
@@ -24,6 +28,10 @@ const WINDOW_WIDTH: f32 = 1000.0;
 const WINDOW_HEIGHT: f32 = 760.0;
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 8.0;
+/// How long a new display size must hold before the page is re-rendered.
+const RENDER_SETTLE: std::time::Duration = std::time::Duration::from_millis(90);
+/// Recent page renders kept as GPU tiles: the current page and neighbours.
+const TILE_CACHE_PAGES: usize = 4;
 
 /// Run the Vellum window.
 pub fn run(
@@ -134,8 +142,23 @@ impl VellumApp {
         }
         let shared = self.runtime.get();
         let generation = shared.lock().unwrap().document;
+        let weak = Arc::downgrade(&document);
         document.prefetch_at_scale(page, render_scale_milli, move |result| {
-            shared.lock().unwrap().results.push(Completion::Page {
+            // Split the new render into GPU tiles here, on the render
+            // worker, so the UI thread only uploads finished tiles.
+            let tiles = result
+                .as_ref()
+                .ok()
+                .and_then(|_| weak.upgrade())
+                .and_then(|document| document.cached_render(page).ok().flatten())
+                .map(|rendered| Arc::new(PageTiles::new(rendered.bitmap)));
+            let mut rt = shared.lock().unwrap();
+            if let Some(tiles) = tiles
+                && rt.document == generation
+            {
+                remember_tiles(&mut rt.page_tiles, tiles);
+            }
+            rt.results.push(Completion::Page {
                 document: generation,
                 page,
                 result,
@@ -144,6 +167,18 @@ impl VellumApp {
     }
 
     fn prefetch_neighbors(&self, page: usize) {
+        let Some(document) = self.document.get() else {
+            return;
+        };
+        if !document.is_image() {
+            // PDF pages are rendered at the size the page view lays out at.
+            // Before the first layout that size is unknown, and a render at
+            // a guessed scale would only delay the real one.
+            if let Some(display) = self.display_box() {
+                self.prefetch_pdf_neighbours(&document, page, display);
+            }
+            return;
+        }
         if page > 0 {
             self.request_page(page - 1);
         }
@@ -151,6 +186,102 @@ impl VellumApp {
             self.request_page(page + 1);
         }
         self.request_page(page);
+    }
+
+    /// The physical page box the PDF page view last laid out at.
+    fn display_box(&self) -> Option<(u32, u32)> {
+        let display = self.runtime.get().lock().unwrap().display.clone();
+        let target = *display.lock().unwrap();
+        target.map(|(_, width, height)| (width, height))
+    }
+
+    fn prefetch_pdf_neighbours(&self, document: &Document, page: usize, display: (u32, u32)) {
+        // The worker renders the newest request first, so queue the page
+        // being looked at last.
+        let neighbours = [page.checked_sub(1), Some(page + 1), Some(page)];
+        for neighbour in neighbours.into_iter().flatten() {
+            if neighbour >= document.page_count() {
+                continue;
+            }
+            if let Ok(scale) = document.render_scale_milli_for(neighbour, display.0, display.1) {
+                self.request_page_at_scale(neighbour, scale);
+            }
+        }
+    }
+
+    /// Re-render the current PDF page once its display size settles.
+    ///
+    /// The page view reports its physical size from layout; this runs from
+    /// `on_idle`. A request made while another render of the page is in
+    /// flight is retried on a later tick, so the latest size always wins.
+    pub(super) fn schedule_page_render(&self) {
+        if self.edited_bitmap.get().is_some() {
+            return;
+        }
+        let Some(document) = self.document.get().filter(|document| !document.is_image()) else {
+            return;
+        };
+        let shared = self.runtime.get();
+        let mut rt = shared.lock().unwrap();
+        let target = *rt.display.lock().unwrap();
+        let Some((page, width, height)) = target else {
+            return;
+        };
+        if page != self.current_page.get() {
+            return;
+        }
+        let Ok(scale) = document.render_scale_milli_for(page, width, height) else {
+            return;
+        };
+        let generation = rt.document;
+        let now = std::time::Instant::now();
+        let shown = document.cached_render(page).ok().flatten();
+        let since = match rt.wanted {
+            Some((g, p, s, since)) if (g, p, s) == (generation, page, scale) => since,
+            _ => {
+                rt.wanted = Some((generation, page, scale, now));
+                now
+            }
+        };
+        // The first render of a page is not debounced: nothing is shown yet.
+        if shown.is_some() && now.duration_since(since) < RENDER_SETTLE {
+            return;
+        }
+        if shown
+            .as_ref()
+            .is_some_and(|shown| shown.render_scale_milli == scale)
+        {
+            if rt.neighbours != Some((generation, page, scale)) {
+                rt.neighbours = Some((generation, page, scale));
+                drop(rt);
+                self.prefetch_pdf_neighbours(&document, page, (width, height));
+            }
+            return;
+        }
+        if document.pending_render_scale(page).is_some() {
+            return;
+        }
+        drop(rt);
+        self.request_page_at_scale(page, scale);
+    }
+
+    /// The GPU tiles of the current render of a PDF page, built once per render.
+    fn page_tiles(&self, page: usize) -> Option<Arc<PageTiles>> {
+        let document = self.document.get()?;
+        let rendered = document.cached_render(page).ok().flatten()?;
+        let shared = self.runtime.get();
+        if let Some(tiles) = shared
+            .lock()
+            .unwrap()
+            .page_tiles
+            .iter()
+            .find(|tiles| Arc::ptr_eq(tiles.bitmap(), &rendered.bitmap))
+        {
+            return Some(tiles.clone());
+        }
+        let tiles = Arc::new(PageTiles::new(rendered.bitmap));
+        remember_tiles(&mut shared.lock().unwrap().page_tiles, tiles.clone());
+        Some(tiles)
     }
 
     fn move_page(&self, delta: isize) {
@@ -216,14 +347,8 @@ impl VellumApp {
         self.set_fullscreen_mode(!self.fullscreen.get());
     }
 
-    fn draw_canvas(
-        &self,
-        buffer: &mut [u8],
-        width: u32,
-        height: u32,
-        page: usize,
-        fallback: Option<Arc<vellum_core::Bitmap>>,
-    ) {
+    /// Draw the editable raster image. PDF pages use [`PageView`] instead.
+    fn draw_canvas(&self, buffer: &mut [u8], width: u32, height: u32) {
         if let Some(bitmap) = self.edited_bitmap.get() {
             let scale = scarlet_ui::graphics::current_scale_milli().max(1) as f32 / 1000.0;
             let mapping = CanvasMapping {
@@ -237,22 +362,7 @@ impl VellumApp {
             self.draw_selection(buffer, width, height, mapping);
             return;
         }
-        let Some(document) = self.document.get() else {
-            fill_canvas(buffer, [38, 40, 46, 255]);
-            return;
-        };
-
-        let render_scale_milli = document
-            .render_scale_milli_for(page, width, height)
-            .unwrap_or(1_000);
-        self.request_page_at_scale(page, render_scale_milli);
-
-        let bitmap = document
-            .cached_page_at_scale(page, render_scale_milli)
-            .ok()
-            .flatten()
-            .or(fallback);
-        draw_bitmap_to_canvas(buffer, width, height, bitmap.as_deref());
+        fill_canvas(buffer, [38, 40, 46, 255]);
     }
 
     fn capture_key(&self, event: KeyEvent) -> bool {
@@ -324,7 +434,12 @@ impl VellumApp {
     }
 
     fn content(&self) -> impl View + Clone + use<> {
-        let bitmap = self.current_bitmap();
+        let is_pdf = self.edited_bitmap.get().is_none()
+            && self
+                .document
+                .get()
+                .is_some_and(|document| !document.is_image());
+        let bitmap = if is_pdf { None } else { self.current_bitmap() };
         let zoom = self.zoom.get();
         let fit_to_window = self.fit_to_window.get();
         let page = self.current_page.get();
@@ -358,21 +473,35 @@ impl VellumApp {
             String::new()
         };
         let canvas_app = self.clone();
-        let canvas_fallback = bitmap.clone();
         let pointer = self.clone();
         let canvas = CanvasView::new(
             canvas_width,
             canvas_height,
             Rc::new(move |buffer, width, height| {
-                canvas_app.draw_canvas(buffer, width, height, page, canvas_fallback.clone());
+                canvas_app.draw_canvas(buffer, width, height);
             }),
         )
         .on_event(move |event| pointer.image_event(event))
         .focusable(self.canvas_focus.clone());
-        let canvas_content = zstack! {
-            canvas.frame(content_width, content_height),
-        }
-        .alignment(Alignment::Center);
+        let page_view = PageView::new(
+            page,
+            (page_width, page_height),
+            Size::new(canvas_width, canvas_height),
+            if is_pdf { self.page_tiles(page) } else { None },
+            self.runtime.get().lock().unwrap().display.clone(),
+        )
+        .focusable(self.canvas_focus.clone());
+        let canvas_content = scarlet_ui::if_view!(
+            is_pdf,
+            zstack! {
+                page_view.frame(content_width, content_height),
+            }
+            .alignment(Alignment::Center),
+            zstack! {
+                canvas.frame(content_width, content_height),
+            }
+            .alignment(Alignment::Center)
+        );
         let scroll = ScrollView::new(canvas_content).axes(ScrollAxis::Both);
         let scroll = if fit_to_window {
             scroll
@@ -474,6 +603,14 @@ fn fill_canvas(buffer: &mut [u8], color: [u8; 4]) {
     for pixel in buffer.chunks_exact_mut(4) {
         pixel.copy_from_slice(&color);
     }
+}
+
+/// Keep a render's tiles, dropping the oldest beyond the cache size.
+fn remember_tiles(cache: &mut Vec<Arc<PageTiles>>, tiles: Arc<PageTiles>) {
+    cache.retain(|cached| !Arc::ptr_eq(cached.bitmap(), tiles.bitmap()));
+    cache.push(tiles);
+    let excess = cache.len().saturating_sub(TILE_CACHE_PAGES);
+    cache.drain(..excess);
 }
 
 fn draw_bitmap_to_canvas(
@@ -657,6 +794,7 @@ impl Application for VellumApp {
     }
     fn on_idle(&mut self) {
         self.poll_editor();
+        self.schedule_page_render();
     }
     fn scenes(&self) -> impl Scene {
         scarlet_ui::scenes! {
