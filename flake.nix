@@ -91,6 +91,7 @@
           # Scarlet artifacts, for Scarlet images to compose:
           #
           #   scarlet-aarch64  bin/vellum
+          #   scarlet-riscv64  bin/vellum
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
@@ -103,10 +104,9 @@
               ./vellum
             ];
           };
-          scarlet-aarch64 = scarlet-rust-toolchain.lib.buildRustPackage {
-            inherit pkgs src;
-            name = "vellum-scarlet-aarch64";
-            target = "aarch64-unknown-scarlet";
+          scarlet = arch: target: scarlet-rust-toolchain.lib.buildRustPackage {
+            inherit pkgs src target;
+            name = "vellum-scarlet-${arch}";
             cargoHash = "sha256-/xzTKE9Tq+DB0y4nKsH2ZM+UlY2VTaW//NVu8xLoRtA=";
             package = "vellum";
             bins = [ "vellum" ];
@@ -114,10 +114,12 @@
               install -Dm644 ${src}/LICENSE $out/share/licenses/vellum/LICENSE
             '';
           };
+          scarlet-aarch64 = scarlet "aarch64" "aarch64-unknown-scarlet";
+          scarlet-riscv64 = scarlet "riscv64" "riscv64gc-unknown-scarlet";
         in
         {
           packages = {
-            inherit cargo-scarlet cargo-scarlet-plugin-limine scarlet-aarch64;
+            inherit cargo-scarlet cargo-scarlet-plugin-limine scarlet-aarch64 scarlet-riscv64;
             default = cargo-scarlet;
           };
 
