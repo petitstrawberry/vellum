@@ -107,7 +107,7 @@
             inherit pkgs src;
             name = "vellum-scarlet-aarch64";
             target = "aarch64-unknown-scarlet";
-            cargoHash = "sha256-VfjrYddaUt/8WJXqWa+cQ2UEMBkcmZcxx8plueA/cfs=";
+            cargoHash = "sha256-/xzTKE9Tq+DB0y4nKsH2ZM+UlY2VTaW//NVu8xLoRtA=";
             package = "vellum";
             bins = [ "vellum" ];
             postInstall = ''
